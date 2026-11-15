@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * ABUSE REPORTER - v1.4.4
+ * ABUSE REPORTER - v1.4.5
  * ============================================================
  */
 
@@ -646,12 +646,13 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
     reasons.push("Obfuscated Base64/Quoted-Printable encoding detected in raw headers");
   }
 
-  // 3. Authentication signals
+    // 3. Authentication signals (UPDATED)
   var authResults = headerText.match(/Authentication-Results:[^\n]*/gi) || [];
   var receivedSpf = headerText.match(/Received-SPF:[^\n]*/gi) || [];
   var allAuthLines = authResults.concat(receivedSpf).join(" ").toLowerCase();
   var spfFail = /spf=(fail|softfail)/.test(allAuthLines);
-  var dkimFail = /dkim=fail/.test(allAuthLines);
+  // AGGIUNTO: cattura anche permerror (chiave mancante/non valida) e temperror
+  var dkimFail = /dkim=(fail|permerror|temperror)/.test(allAuthLines);
   var dmarcFail = /dmarc=fail/.test(allAuthLines);
   if (spfFail || dkimFail || dmarcFail) {
     score += 3;
@@ -669,7 +670,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
     }
   });
 
-  // 5. Reply-To different from From
+    // 5. Reply-To different from From
   var replyToMatch = headerText.match(/Reply-To:\s*.*?<?([^\s<>]+@[^\s<>]+)>?/i);
   if (replyToMatch) {
     var replyDomain = (replyToMatch[1].split("@")[1] || "").toLowerCase();
@@ -677,6 +678,17 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
       score += 2;
       signalCategories.replyto = true;
       reasons.push("Reply-To (" + replyDomain + ") differs from From (" + fromDomain + ")");
+    }
+  }
+
+  // 5b. Return-Path Domain Mismatch (NEW)
+  var returnPathMatch = headerText.match(/Return-Path:\s*<?([^>\s]+)>?/i);
+  if (returnPathMatch) {
+    var returnPathDomain = (returnPathMatch[1].split("@")[1] || "").toLowerCase();
+    if (returnPathDomain && fromDomain && returnPathDomain !== fromDomain) {
+      score += 3;
+      signalCategories.auth = true;
+      reasons.push("Return-Path domain ('" + returnPathDomain + "') differs from From domain ('" + fromDomain + "')");
     }
   }
 
@@ -766,7 +778,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
     }
   }
 
-  // 10. Suspicious Domain Structure & Display Name Mismatch (ESPANSO)
+  // 10. Suspicious Domain Structure & Display Name Mismatch (UPDATED)
   var domainParts = fromDomain.split('.');
   if (domainParts.length >= 5) {
     score += 3;
@@ -774,10 +786,10 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
     reasons.push("Suspiciously deep subdomain structure (typical of burner domains)");
   }
   if (displayName && emailLocalPart) {
-    var nameClean = displayName.toLowerCase().replace(/\s+/g, '');
+    // AGGIUNTO: il trattino '-' ora è consentito nella pulizia del nome
+    var nameClean = displayName.toLowerCase().replace(/[^a-z\s-]/g, '');
     var localClean = emailLocalPart.toLowerCase();
-    // AGGIUNTO: 'hello' e 'noreply' alla lista delle parti locali sospette
-    if (/^[a-z\s]+$/.test(nameClean) && /[0-9]|alert|no-reply|info|support|admin|careers|hr|hello|noreply/i.test(localClean)) {
+    if (/^[a-z\s-]+$/.test(nameClean) && /[0-9]|alert|no-reply|info|support|admin|careers|hr/i.test(localClean)) {
       if (!nameClean.includes(localClean.replace(/[^a-z]/g, '')) && !localClean.includes(nameClean.replace(/[^a-z]/g, ''))) {
         score += 2;
         signalCategories.structural = true;
@@ -785,6 +797,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
       }
     }
   }
+
   // 11. Expanded Payment/Account Phishing Keywords
   var extendedPhishingKeywords = /\b(payment failed|update payment|subscription renewal|cloud storage|account suspended|verify your identity|urgent action|required action|deposit successful|funds available|transaction id|order confirmed)\b/i;
   if (extendedPhishingKeywords.test(subject + " " + bodyLower)) {
