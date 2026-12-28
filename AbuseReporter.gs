@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * ABUSE REPORTER - v1.6.0
+ * ABUSE REPORTER - v1.6.1
  * Reports messages found in the Gmail Spam folder to the abuse contact
  * of the network that sent them. License: MIT.
  * ============================================================
@@ -36,7 +36,7 @@ var QUOTA_RESERVE = 20;
 var MAX_RUNTIME_MS = 5 * 60 * 1000;
 
 // Domains confirmed to be dead, bouncing, or intentional sinkholes.
-var DEAD_END_ABUSE_DOMAINS = ["netcocloud.com", "bulkmaily.com"];
+var DEAD_END_ABUSE_DOMAINS = ["bulkmaily.com"];
 
 // Map of overrides for known typos or reliable operational domains.
 var ABUSE_DOMAIN_OVERRIDES = {
@@ -91,7 +91,8 @@ var ESCALATION_RULES = {
   "kimsufi": ["hostmaster@ovh.net", "security@ovh.net"],
   "soyoustart": ["hostmaster@ovh.net", "security@ovh.net"],
   "alibaba": ["abuse-report@alibabacloud.com", "security@alibaba-inc.com"],
-  "aliyun": ["abuse-report@alibabacloud.com", "security@alibaba-inc.com"]
+  "aliyun": ["abuse-report@alibabacloud.com", "security@alibaba-inc.com"],
+  "netcocloud": ["cirt@cirt.gov.bd"]
 };
 
 
@@ -935,7 +936,7 @@ function buildArfBlob(result, evalResult, subject, messageDate) {
   try {
     var envelope = result.evidenceHeader.match(/^Return-Path:\s*<?([^>\s]*)>?/mi);
     var arf = "Feedback-Type: " + (evalResult.category === "phishing" ? "fraud" : "abuse") + "\n" +
-              "User-Agent: AppsScriptAbuseReporter/1.6.0\nVersion: 1\n" +
+              "User-Agent: AppsScriptAbuseReporter/1.6.1\nVersion: 1\n" +
               "Original-Mail-From: " + (envelope ? envelope[1] : "") + "\n" +
               "Source-IP: " + result.ip + "\nArrival-Date: " + messageDate.toUTCString() + "\n" +
               "Reported-Domain: " + evalResult.fromDomain + "\nOriginal-Subject: " + subject + "\n";
@@ -1087,7 +1088,7 @@ function ipToLong(ip) {
 
 
 function fetchRdapAndExtract(url) {
-  var options = { muteHttpExceptions: true, followRedirects: true, headers: { "User-Agent": "AbuseReporter/1.6.0" } };
+  var options = { muteHttpExceptions: true, followRedirects: true, headers: { "User-Agent": "AbuseReporter/1.6.1" } };
   var res = fetchWithRetry(url, options, 3);
   if (!res) return [];
   var code = res.getResponseCode(), text = res.getContentText();

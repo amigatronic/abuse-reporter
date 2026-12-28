@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.1] - 2026-12-28
+
+### Changed
+- `netcocloud.com` removed from `DEAD_END_ABUSE_DOMAINS`: reports are sent to the registered abuse contact.
+- Added a `netcocloud` escalation rule that sends a BCC copy to BGD e-GOV CIRT (`cirt@cirt.gov.bd`).
+
 ## [1.6.0] - 2026-12-27
 
 ### Changed
