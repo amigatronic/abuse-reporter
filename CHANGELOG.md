@@ -2,6 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.0] - 2026-12-27
+
+### Changed
+- `DRY_RUN` now defaults to `true` and no longer adds labels.
+- Forwarded messages are analyzed only for `TRUSTED_FORWARDER_ADDRESSES`.
+- Hard-coded excluded IP prefixes moved to `EXCLUDED_IP_PREFIXES` (default: `209.85.`).
+- Daily quota uses `MailApp.getRemainingDailyQuota()`.
+- Processed or unresolvable threads are labeled and excluded from later searches.
+
+### Fixed
+- IANA RDAP bootstrap was parsed with wrong array indexes.
+- RDAP role filtering also collected contacts of non-abuse roles.
+- IPv6 addresses were truncated or kept the `IPv6:` prefix.
+- The lookup cache was written but never read, and could exceed the property size limit.
+- IPs could be taken from message bodies or forged HELO names.
+- Incorrect APNIC fallback for `104.` and `105.` addresses.
+- `ip-api.com` fallback used HTTPS, not available on the free tier.
+- Wrong ISP field for `ipwho.is`.
+- Brand names matched inside unrelated words; other regular expression errors.
+- Masked-link detection now scans the HTML body.
+- Formula injection in the Google Sheet log.
+- "Full headers attached" text when headers were included inline.
+- Messages marked as "skipped" forwards were still reported.
+
+### Removed
+- Unsupported `headers` option of `GmailApp.sendEmail`.
+- Public IP lookup (it returned a Google server address, not yours).
+- Unreachable header-based abuse address fallback.
+
 ## [1.4.3] - 2026-10-20
 
 ### Added

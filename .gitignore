@@ -1,5 +1,4 @@
 # Google Apps Script
-appsscript.json
 *.log
 .env
 

@@ -1,6 +1,8 @@
 /**
  * ============================================================
- * ABUSE REPORTER - v1.5.1
+ * ABUSE REPORTER - v1.6.0
+ * Reports messages found in the Gmail Spam folder to the abuse contact
+ * of the network that sent them. License: MIT.
  * ============================================================
  */
 
@@ -16,6 +18,23 @@ var MAX_PER_PROVIDER = 3;
 // Domains that should NEVER be reported, even if they appear in spam (e.g., internal company domains).
 var TRUSTED_SENDER_DOMAINS = [];
 
+// Addresses whose forwards (attached or inline) are trusted. Only for these senders the
+// script reads the IP from the forwarded original; otherwise a spammer could forge a
+// "forwarded" block and make you report an innocent network.
+var TRUSTED_FORWARDER_ADDRESSES = [];
+
+// IP prefixes that must never be reported (your mail provider, your ISP, your relays).
+var EXCLUDED_IP_PREFIXES = ["209.85."];
+
+// Minimum score required to send a report. Lower scores go to Abuse/NeedsReview.
+var MIN_SCORE_TO_REPORT = 1;
+
+// Recipients left unused in the daily Gmail quota as a safety margin.
+var QUOTA_RESERVE = 20;
+
+// Stop before the Apps Script execution limit (6 minutes).
+var MAX_RUNTIME_MS = 5 * 60 * 1000;
+
 // Domains confirmed to be dead, bouncing, or intentional sinkholes.
 var DEAD_END_ABUSE_DOMAINS = ["netcocloud.com", "bulkmaily.com"];
 
@@ -27,7 +46,8 @@ var ABUSE_DOMAIN_OVERRIDES = {
 // Known abuse trap domains that should be ignored to prevent false reporting.
 var KNOWN_TRAP_ABUSE_DOMAINS = [];
 
-// If true, attaches an RFC 5965 compliant Feedback Report (ARF) format text file to the email.
+// If true, attaches a plain-text summary using RFC 5965 (ARF) field names.
+// Note: this is NOT a full multipart/report ARF message.
 var USE_ARF_ATTACHMENT = false;
 
 // If true, logs evaluation results (score, category, subject, sender) to a Google Sheet.
@@ -46,7 +66,10 @@ var CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 var CACHE_PROPERTY_KEY = "ABUSE_LOOKUP_CACHE_V1";
 
 // Maximum number of entries to keep in the persistent cache to avoid quota limits.
-var CACHE_MAX_ENTRIES = 150;
+var CACHE_MAX_ENTRIES = 80;
+
+// Script Properties accept at most 9 KB per value.
+var CACHE_MAX_BYTES = 8500;
 
 // Internal variable: holds the loaded IPv4 RDAP bootstrap data. Do not modify.
 var RDAP_BOOTSTRAP = null;
@@ -57,16 +80,14 @@ var PERSISTENT_CACHE = {};
 // Internal variable: flag to prevent unnecessary Script Property writes if the cache hasn't changed. Do not modify.
 var CACHE_DIRTY = false;
 
-// If true, the script will evaluate and log actions but will NOT send emails or move messages to trash.
-var DRY_RUN = false;
+// If true, the script will evaluate and log actions but will NOT send emails, add labels or move messages to trash.
+var DRY_RUN = true;
 
 // --- ESCALATION CONFIGURATION ---
-// Maps provider keywords to their specific escalation CC emails.
-// This prevents mixing up escalation contacts (e.g., sending OVH emails to Alibaba).
+// Maps provider keywords to additional escalation addresses (sent in BCC).
+// Keys are lowercase substrings of the provider name. The object may be empty.
 var ESCALATION_RULES = {
   "ovh": ["hostmaster@ovh.net", "security@ovh.net"],
-  "ovhcloud": ["hostmaster@ovh.net", "security@ovh.net"],
-  "ovh.net": ["hostmaster@ovh.net", "security@ovh.net"],
   "kimsufi": ["hostmaster@ovh.net", "security@ovh.net"],
   "soyoustart": ["hostmaster@ovh.net", "security@ovh.net"],
   "alibaba": ["abuse-report@alibabacloud.com", "security@alibaba-inc.com"],
@@ -97,34 +118,33 @@ function runAbuseReportPass() {
     Logger.log("Aborting execution due to configuration issues. Please check CONFIG variables.");
     return;
   }
+  if (!checkDailyQuota()) return;
 
-  // <-- QUOTA CHECK: Abort execution if daily limit is reached
-  if (!checkDailyQuota()) {
-    Logger.log("Aborting execution due to daily email quota limit reached.");
-    return;
-  }
-
-  var threads = GmailApp.search("in:spam", 0, MAX_THREADS_PER_RUN);
+  // Already labeled threads are excluded so they do not fill the processing window.
+  var query = "in:spam -label:abuse-reported -label:abuse-needsreview -label:abuse-likelyfalsepositive";
+  var threads = GmailApp.search(query, 0, MAX_THREADS_PER_RUN);
   if (threads.length === 0) {
-    Logger.log("No emails found in spam.");
+    Logger.log("No unprocessed emails found in spam.");
     return;
   }
-  
+
   PERSISTENT_CACHE = loadPersistentCache();
-  var myPublicIp = getMyPublicIp();
-  if (myPublicIp) {
-    Logger.log("Current execution public IP: " + myPublicIp);
-  }
-  
+  var startTime = Date.now();
   var sentToProvider = {};
-  var reviewLabel = getOrCreateLabel("Abuse/NeedsReview");
-  var fpLabel = getOrCreateLabel("Abuse/LikelyFalsePositive");
-  
+  var labels = {
+    review: getOrCreateLabel("Abuse/NeedsReview"),
+    falsePositive: getOrCreateLabel("Abuse/LikelyFalsePositive"),
+    reported: getOrCreateLabel("Abuse/Reported")
+  };
+
   for (var i = 0; i < threads.length; i++) {
+    if (Date.now() - startTime > MAX_RUNTIME_MS || !checkDailyQuota()) break;
     var messages = threads[i].getMessages();
     for (var j = 0; j < messages.length; j++) {
+      if (messages[j].isDraft() || messages[j].isInTrash()) continue;
       try {
-        processOneMessage(threads[i], messages[j], myPublicIp, sentToProvider, reviewLabel, fpLabel);
+        // Stop at the first message that settles the outcome of the thread.
+        if (processOneMessage(threads[i], messages[j], sentToProvider, labels)) break;
       } catch (msgErr) {
         Logger.log("--> ERROR processing message, skipped | " + msgErr.toString());
       }
@@ -133,183 +153,125 @@ function runAbuseReportPass() {
   savePersistentCache(PERSISTENT_CACHE);
 }
 
-function processOneMessage(thread, message, myPublicIp, sentToProvider, reviewLabel, fpLabel) {
-  // SAFETY CHECK: Skip if message object is missing
-  if (!message) {
-    Logger.log("--> SKIPPED: message object is undefined or null");
-    return;
-  }
-  
+function processOneMessage(thread, message, sentToProvider, labels) {
   var messageId = message.getId();
-  
-  // Anti-duplicate check: skip if already labeled by this script
-  var threadLabels = thread.getLabels();
-  for (var i = 0; i < threadLabels.length; i++) {
-    var labelName = threadLabels[i].getName();
-    if (labelName === "Abuse/NeedsReview" || labelName === "Abuse/LikelyFalsePositive" || labelName === "Abuse/Reported") {
-      Logger.log("--> SKIPPED: already processed/labeled | msgId=" + messageId);
-      return;
-    }
-  }
-
   var rawContent = message.getRawContent();
   var rawHeader = unfoldHeaders(rawContent.split(/\r?\n\r?\n/)[0]);
   var bodyText = getMessageBodyText(message);
-  var subject = message.getSubject();
+  var subject = message.getSubject() || "";
   var fromDecoded = message.getFrom();
   var fromRawMatch = rawHeader.match(/^From:[^\n]*/mi);
   var fromRaw = fromRawMatch ? fromRawMatch[0].replace(/^From:\s*/i, "") : "";
-  
-  var evalResult = evaluateMessage(rawHeader, bodyText, subject, fromDecoded, fromRaw, rawContent);
+
+  var evalResult = evaluateMessage(rawHeader, bodyText, subject, fromDecoded, fromRaw, rawContent, message.getBody());
 
   if (evalResult.category === "likely-false-positive") {
-    thread.addLabel(fpLabel);
+    applyLabel(thread, labels.falsePositive);
     Logger.log("--> LIKELY FALSE POSITIVE | msgId=" + messageId + " | " + evalResult.reasons.join("; "));
-    return;
+    return true;
   }
 
   // Log to sheet ONLY after passing the false-positive filter
   logToSheet([new Date(), messageId, thread.getId(), evalResult.category, evalResult.score, subject, fromDecoded]);
 
-  var result = analyzeAbuseHeader(rawHeader, bodyText, message, myPublicIp, evalResult.fromDomain);
-  if (result.ip && myPublicIp && result.ip === myPublicIp) {
-    Logger.log("--> SKIPPED: extracted IP matches current execution IP | msgId=" + messageId);
-    return;
-  }
-  if (!result.abuseEmails || result.abuseEmails.length === 0) {
-    Logger.log("--> NO ABUSE ADDRESS FOUND | msgId=" + messageId + " | Provider: " + result.provider + " | IP: " + (result.ip || "N/A"));
-    return;
+  if (evalResult.holdForReview || evalResult.score < MIN_SCORE_TO_REPORT) {
+    applyLabel(thread, labels.review);
+    Logger.log("--> HELD FOR REVIEW | msgId=" + messageId + " | score=" + evalResult.score);
+    return true;
   }
 
-  var abuseRecipient = result.abuseEmails[0];
-  if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(abuseRecipient)) {
-    Logger.log("--> INVALID ABUSE EMAIL | msgId=" + messageId + " | " + abuseRecipient);
-    return;
+  var result = analyzeAbuseHeader(rawHeader, bodyText, message);
+  var targets = getSafeAbuseTargets(result.ip, result.abuseEmails, evalResult.fromDomain);
+  if (targets.length === 0) {
+    applyLabel(thread, labels.review);
+    Logger.log("--> NO USABLE ABUSE ADDRESS | msgId=" + messageId + " | Provider: " + result.provider + " | IP: " + (result.ip || "N/A"));
+    return true;
   }
-  if (!isSafeAbuseTarget(result.ip, result.abuseEmails, evalResult.fromDomain)) {
-    thread.addLabel(reviewLabel);
-    Logger.log("--> ANTI-SELF-REPORT CHECK FAILED | msgId=" + messageId + " | IP: " + result.ip + " | Abuse: " + abuseRecipient);
-    return;
-  }
+  var finalToAddress = targets[0];
 
-  var providerKey = result.provider || abuseRecipient;
-  sentToProvider[providerKey] = (sentToProvider[providerKey] || 0) + 1;
-  if (sentToProvider[providerKey] > MAX_PER_PROVIDER) {
+  var providerKey = (result.provider && result.provider !== "Unknown") ? result.provider : finalToAddress;
+  if ((sentToProvider[providerKey] || 0) >= MAX_PER_PROVIDER) {
+    // Not labeled: it will be retried in a later run.
     Logger.log("--> PER-PROVIDER LIMIT REACHED | msgId=" + messageId + " | " + providerKey);
-    return;
+    return true;
   }
 
-  var finalToAddress = abuseRecipient;
   var bccAddresses = "";
   var providerLower = (result.provider || "").toLowerCase();
-  var isEscalationTarget = false;
-
- for (var keyword in ESCALATION_RULES) {
+  for (var keyword in ESCALATION_RULES) {
     if (providerLower.indexOf(keyword) !== -1) {
-      isEscalationTarget = true;
       bccAddresses = ESCALATION_RULES[keyword].join(",");
       Logger.log("--> ESCALATION TRIGGERED for provider: " + result.provider + " (matched keyword: '" + keyword + "') | BCCing: " + bccAddresses);
       break;
     }
   }
 
-   var emailData = buildEmailBody(evalResult, result, subject);
-  
-  // Check if the provider explicitly prefers headers in the body (e.g., Mailgun/Sinch)
-  var isMailgunOrSinch = providerLower.indexOf("mailgun") !== -1 || providerLower.indexOf("sinch") !== -1;
-  
-  var sendOptions = {
-    name: "Abuse Reporter",
-    headers: { "Auto-Submitted": "auto-generated", "X-Abuse-Report": "true" }
-  };
+  // Some providers (e.g. Mailgun/Sinch) want headers in the body, without attachments.
+  var inlineEvidence = providerLower.indexOf("mailgun") !== -1 || providerLower.indexOf("sinch") !== -1;
+  var emailData = buildEmailBody(evalResult, result, subject, inlineEvidence);
+  var sendOptions = { name: "Abuse Reporter" };
 
-  if (isMailgunOrSinch) {
-    // Provider requested headers in the body, NO attachments for security reasons
-    emailData.body += "\n\n--- FULL RAW HEADERS ---\n" + rawHeader + "\n\n--- ORIGINAL BODY ---\n" + bodyText;
+  if (inlineEvidence) {
+    emailData.body += "\n\n--- FULL RAW HEADERS ---\n" + result.evidenceHeader + "\n\n--- ORIGINAL BODY ---\n" + result.evidenceBody;
   } else {
-    // Standard behavior: attach headers as a text file
-    sendOptions.attachments = [Utilities.newBlob(rawHeader + "\n" + bodyText, "text/plain", "abuse_report_header.txt")];
-    
+    sendOptions.attachments = [Utilities.newBlob(result.evidenceHeader + "\n\n" + result.evidenceBody, "text/plain", "original_message.txt")];
     if (USE_ARF_ATTACHMENT) {
-      var arfBlob = buildArfBlob(result, evalResult, subject, rawHeader);
+      var arfBlob = buildArfBlob(result, evalResult, subject, message.getDate());
       if (arfBlob) sendOptions.attachments.push(arfBlob);
     }
   }
+  if (bccAddresses) sendOptions.bcc = bccAddresses;
 
-  if (bccAddresses) {
-    sendOptions.bcc = bccAddresses;
-  }
+  var summary = " to=" + finalToAddress + (bccAddresses ? " bcc=" + bccAddresses : "") +
+                " provider=" + result.provider + " ip=" + result.ip + " score=" + evalResult.score;
 
-  var sendSuccess = false;
   if (DRY_RUN) {
-    Logger.log("--> DRY RUN: Simulating report to=" + finalToAddress + (bccAddresses ? " bcc=" + bccAddresses : "") + " provider=" + result.provider + " ip=" + result.ip + " | MESSAGE KEPT IN SPAM");
-    sendSuccess = true;
+    sentToProvider[providerKey] = (sentToProvider[providerKey] || 0) + 1;
+    Logger.log("--> DRY RUN: report not sent |" + summary);
+  } else if (sendEmailWithRetry(finalToAddress, emailData.subject, emailData.body, sendOptions, 3)) {
+    sentToProvider[providerKey] = (sentToProvider[providerKey] || 0) + 1;
+    thread.addLabel(labels.reported);
+    message.moveToTrash();
+    Logger.log("--> REPORT SENT | msgId=" + messageId + summary + " | MESSAGE TRASHED");
   } else {
-    sendSuccess = sendEmailWithRetry(finalToAddress, emailData.subject, emailData.body, sendOptions, 3);
+    thread.addLabel(labels.review);
+    Logger.log("--> SEND FAILED after retries | msgId=" + messageId + summary + " | Email KEPT in spam for manual review.");
   }
-
-  if (sendSuccess) {
-    if (!DRY_RUN) {
-      incrementDailyQuota();
-      var reportedLabel = getOrCreateLabel("Abuse/Reported");
-      thread.addLabel(reportedLabel);
-      message.moveToTrash();
-      Logger.log("--> REPORT SENT | msgId=" + messageId + " to=" + finalToAddress + (bccAddresses ? " bcc=" + bccAddresses : "") + " provider=" + result.provider + " ip=" + result.ip + " score=" + evalResult.score + " | MESSAGE TRASHED");
-    }
-  } else {
-    thread.addLabel(reviewLabel);
-    Logger.log("--> SEND FAILED after retries | msgId=" + messageId + " to=" + finalToAddress + " | Email KEPT in spam for manual review.");
-  }
+  return true;
 }
 
 // ============================================================
 // HELPER FUNCTIONS
 // ============================================================
-function buildEmailBody(evalResult, result, subject) {
+function buildEmailBody(evalResult, result, subject, inlineEvidence) {
   var subjectPrefix = evalResult.category === "phishing" ? "PHISHING Notice" : "SPAM Notice";
   var truncatedSubject = subject.length > 80 ? subject.substring(0, 80) + "..." : subject;
-  
+
   var body = "Dear Network Abuse Department,\n\n";
   if (evalResult.category === "phishing") {
-    body += "WARNING: This email appears to be a PHISHING attempt.\n";
-    body += "Indicators: " + evalResult.reasons.join(", ") + "\n\n";
+    body += "WARNING: This email appears to be a PHISHING attempt.\n\n";
   }
   body += "Reporting spam/abusive activity from your network.\n";
   body += "Source IP: " + result.ip + "\n";
   body += "Forward type: " + (result.forwardType || "direct") + "\n";
   body += "Original Subject: " + truncatedSubject + "\n";
   body += "\nDetailed Reasons:\n" + evalResult.reasons.join("\n") + "\n";
-  body += "\nFull headers attached.\n\nRegards,\nAutomated Abuse Reporter";
-  
+  body += "\nOriginal headers and body are " + (inlineEvidence ? "included below." : "attached.");
+  body += "\n\nRegards,\nAutomated Abuse Reporter";
+
   return { subject: subjectPrefix + " - " + truncatedSubject, body: body };
 }
 
 function checkDailyQuota() {
-  var props = PropertiesService.getScriptProperties();
-  var today = new Date().toDateString();
-  var lastDate = props.getProperty("LAST_RUN_DATE");
-  var count = parseInt(props.getProperty("DAILY_EMAIL_COUNT") || "0", 10);
-  
-  // Reset counter if it's a new day
-  if (lastDate !== today) {
-    props.setProperty("LAST_RUN_DATE", today);
-    props.setProperty("DAILY_EMAIL_COUNT", "0");
-    return true;
-  }
-  
-  // Stop if we hit 80 emails to leave a safety margin for the 100/day Gmail limit
-  if (count >= 80) {
-    Logger.log("--> DAILY QUOTA LIMIT REACHED (80/100). Aborting to preserve account health.");
+  // Real remaining recipient quota (BCC recipients count too).
+  var remaining = MailApp.getRemainingDailyQuota();
+  if (remaining <= QUOTA_RESERVE) {
+    Logger.log("--> DAILY QUOTA RESERVE REACHED (" + remaining + " recipients left). Aborting.");
     return false;
   }
   return true;
 }
 
-function incrementDailyQuota() {
-  var props = PropertiesService.getScriptProperties();
-  var count = parseInt(props.getProperty("DAILY_EMAIL_COUNT") || "0", 10);
-  props.setProperty("DAILY_EMAIL_COUNT", (count + 1).toString());
-}
 
 function sendEmailWithRetry(to, subject, body, options, maxRetries) {
   maxRetries = maxRetries || 3;
@@ -332,9 +294,8 @@ function validateConfiguration() {
   if (ENABLE_SHEET_LOG && !LOG_SHEET_ID) {
     issues.push("ENABLE_SHEET_LOG is true but LOG_SHEET_ID is empty.");
   }
-  // Check if ESCALATION_RULES is properly defined and not empty
-  if (typeof ESCALATION_RULES !== 'object' || Object.keys(ESCALATION_RULES).length === 0) {
-    issues.push("ESCALATION_RULES is missing or empty.");
+  if (!ESCALATION_RULES || typeof ESCALATION_RULES !== "object") {
+    issues.push("ESCALATION_RULES must be an object (it may be empty).");
   }
   if (issues.length > 0) {
     Logger.log("CONFIGURATION ISSUES DETECTED: " + issues.join(" | "));
@@ -343,13 +304,6 @@ function validateConfiguration() {
   return true;
 }
 
-function getMyPublicIp() {
-  var res = fetchWithRetry("https://api.ipify.org?format=json", { muteHttpExceptions: true }, 2);
-  if (res && res.getResponseCode() === 200) {
-    try { return JSON.parse(res.getContentText()).ip; } catch (e) {}
-  }
-  return null;
-}
 
 function doGet(e) {
   var expected = PropertiesService.getScriptProperties().getProperty(DOGET_SECRET_PROPERTY);
@@ -358,7 +312,7 @@ function doGet(e) {
   if (!expected) return HtmlService.createHtmlOutput("Web trigger disabled: no secret set in Script Properties.");
   if (!provided) return HtmlService.createHtmlOutput("Unauthorized.");
   
-  // Constant-time-like comparison to prevent timing attacks
+  // Compare every character (the length check still reveals the token length)
   if (provided.length !== expected.length) return HtmlService.createHtmlOutput("Unauthorized.");
   var isValid = true;
   for (var i = 0; i < provided.length; i++) {
@@ -372,7 +326,8 @@ function doGet(e) {
     processAndSendAbuseReports();
     return HtmlService.createHtmlOutput('<html><body style="font-family: Arial; padding: 20px;"><h2>Execution completed</h2><p>Check the logs for details.</p></body></html>');
   } catch (err) {
-    return HtmlService.createHtmlOutput('<html><body style="font-family: Arial; padding: 20px;"><h2>Error: ' + err.message + '</h2></body></html>');
+    Logger.log("Web trigger error: " + err.toString());
+    return HtmlService.createHtmlOutput('<html><body style="font-family: Arial; padding: 20px;"><h2>Execution failed</h2><p>Check the logs for details.</p></body></html>');
   }
 }
 
@@ -397,10 +352,19 @@ function getOrCreateLabel(name) {
   return label || GmailApp.createLabel(name);
 }
 
+function applyLabel(thread, label) {
+  if (!DRY_RUN) thread.addLabel(label);
+}
+
+// Prevents spam subjects/senders from being executed as spreadsheet formulas.
+function sanitizeCell(value) {
+  return (typeof value === "string" && /^[=+\-@]/.test(value)) ? "'" + value : value;
+}
+
 function logToSheet(row) {
   if (!ENABLE_SHEET_LOG || !LOG_SHEET_ID) return;
   try {
-    SpreadsheetApp.openById(LOG_SHEET_ID).getSheets()[0].appendRow(row);
+    SpreadsheetApp.openById(LOG_SHEET_ID).getSheets()[0].appendRow(row.map(sanitizeCell));
   } catch (e) {
     Logger.log("Sheet logging failed: " + e.toString());
   }
@@ -419,10 +383,9 @@ function loadPersistentCache() {
 function savePersistentCache(cache) {
   if (!CACHE_DIRTY) return;
   try {
-    var keys = Object.keys(cache);
-    if (keys.length > CACHE_MAX_ENTRIES) {
-      keys.sort(function(a, b) { return cache[a].ts - cache[b].ts; });
-      keys.slice(0, keys.length - CACHE_MAX_ENTRIES).forEach(function(k) { delete cache[k]; });
+    var keys = Object.keys(cache).sort(function(a, b) { return cache[a].ts - cache[b].ts; });
+    while (keys.length > 0 && (keys.length > CACHE_MAX_ENTRIES || JSON.stringify(cache).length > CACHE_MAX_BYTES)) {
+      delete cache[keys.shift()];
     }
     PropertiesService.getScriptProperties().setProperty(CACHE_PROPERTY_KEY, JSON.stringify(cache));
     CACHE_DIRTY = false;
@@ -431,60 +394,55 @@ function savePersistentCache(cache) {
   }
 }
 
-function getCachedAbuseEmails(ip, cache) {
+function getCachedLookup(ip, cache) {
   var entry = cache[ip];
   if (!entry || (Date.now() - entry.ts > CACHE_TTL_MS)) return null;
-  return entry.emails;
+  return { provider: entry.provider || "Unknown", abuseEmails: entry.emails };
 }
 
-function setCachedAbuseEmails(ip, emails, cache) {
-  cache[ip] = { emails: emails, ts: Date.now() };
+function setCachedLookup(ip, provider, emails, cache) {
+  cache[ip] = { provider: provider, emails: emails, ts: Date.now() };
   CACHE_DIRTY = true;
 }
 
 // ============================================================
 // DIRECT VS FORWARDED EMAIL DETECTION
 // ============================================================
-function analyzeAbuseHeader(headerText, bodyText, message, myPublicIp, fromDomain) {
-  if ((!headerText || headerText.trim() === "") && (!bodyText || bodyText.trim() === "")) {
-    return { provider: "N/A", ip: null, abuseEmails: [], forwardType: "n/a" };
-  }
-  var subject = message ? message.getSubject() : "";
-  var fwd = message ? detectForwardType(message, subject) : { type: "direct", raw: null };
+function analyzeAbuseHeader(headerText, bodyText, message) {
+  var subject = message.getSubject() || "";
+  var from = String(message.getFrom() || "").toLowerCase();
+  var sender = (from.match(/<([^>]+)>/) || [null, from])[1].trim();
+  var trusted = TRUSTED_FORWARDER_ADDRESSES.some(function(a) { return a.toLowerCase() === sender; });
+  var forwardType = "direct";
+  var evidenceHeader = headerText;
+  var evidenceBody = bodyText || "";
   var ip = null;
-  var combinedText;
-  
-  if (fwd.type === "attachment" && fwd.raw) {
-    var rawParts = fwd.raw.split(/\r?\n\r?\n/);
-    var origHeader = unfoldHeaders(rawParts[0]);
-    var origBody = rawParts.slice(1).join("\n");
-    ip = extractIpFromHeader(origHeader) || extractIpFromHeader(origBody);
-    combinedText = origHeader + "\n" + origBody;
-  } else {
-    var inlineBlock = extractInlineForwardedHeaderBlock(bodyText);
-    if (inlineBlock) {
-      fwd.type = "inline";
-      ip = extractIpFromHeader(bodyText);
-      if (!ip || ip === myPublicIp) {
-        var headerIp = extractIpFromHeader(headerText);
-        if (headerIp && headerIp !== myPublicIp) ip = headerIp;
-      }
+
+  if (trusted) {
+    var fwd = detectForwardType(message, subject);
+    if (fwd.type === "attachment") {
+      var parts = fwd.raw.split(/\r?\n\r?\n/);
+      forwardType = "attachment";
+      evidenceHeader = unfoldHeaders(parts[0]);
+      evidenceBody = parts.slice(1).join("\n\n");
+      ip = extractIpFromHeader(evidenceHeader);
     } else {
-      ip = extractIpFromHeader(headerText);
-      if (!ip || (myPublicIp && ip === myPublicIp)) {
-        var bodyIp = extractIpFromHeader(bodyText);
-        if (bodyIp && bodyIp !== myPublicIp) ip = bodyIp;
+      var inlineBlock = extractInlineForwardedHeaderBlock(bodyText);
+      if (inlineBlock) {
+        forwardType = "inline";
+        // Never fall back to the outer header: it belongs to the forwarder.
+        ip = extractIpFromHeader(bodyText);
       }
     }
-    combinedText = headerText + "\n" + (bodyText || "");
   }
-  
-  if (!ip) return { provider: "Source IP not found", ip: null, abuseEmails: [], forwardType: fwd.type };
-  
-  var providerData = getAbuseFromIp(ip, headerText, fromDomain);
-  providerData.ip = ip;
-  providerData.forwardType = fwd.type;
-  return providerData;
+  if (forwardType === "direct") ip = extractIpFromHeader(headerText);
+
+  var data = ip ? getAbuseFromIp(ip, evidenceHeader) : { provider: "Source IP not found", abuseEmails: [] };
+  data.ip = ip;
+  data.forwardType = forwardType;
+  data.evidenceHeader = evidenceHeader;
+  data.evidenceBody = evidenceBody;
+  return data;
 }
 
 function detectForwardType(message, subject) {
@@ -534,138 +492,86 @@ function extractInlineForwardedHeaderBlock(bodyText) {
 // ============================================================
 function extractIpFromHeader(textToScan) {
   if (!textToScan) return null;
-  var text = unfoldHeaders(textToScan);
-  var regIp4 = "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b";
-  var regIp6 = "(?:(?:[0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(?::[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(?:ffff(?::0{1,4}){0,1}:){0,1}(?:(?:25[0-5]|(?:2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}(?:25[0-5]|(?:2[0-4]|1{0,1}[0-9]){0,1}[0-9])|(?:[0-9a-fA-F]{1,4}:){1,4}:(?:(?:25[0-5]|(?:2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}(?:25[0-5]|(?:2[0-4]|1{0,1}[0-9]){0,1}[0-9]))";
-  var regIp = "(?:" + regIp4 + "|" + regIp6 + ")";
-  var lines = text.split("\n");
-  
-  // TRUST BOUNDARY: Scan top-to-bottom. The FIRST valid, non-excluded IP in a Received header 
-  // represents the most trustworthy boundary (the hop that handed the email to the receiving MTA).
-  // Any Received headers below this are highly likely to be forged by the sender and must be ignored.
+  var lines = unfoldHeaders(textToScan).split(/\r?\n/);
+
+  // TRUST BOUNDARY: scan top-to-bottom. The first public IP in a Received header is the
+  // hop that handed the message to the receiving MTA; lower headers can be forged.
   for (var i = 0; i < lines.length; i++) {
-    if (/^Received:\s*/i.test(lines[i])) {
-      // Skip obviously malformed or forged headers (e.g., missing 'by' clause or containing javascript)
-      if (/javascript:/i.test(lines[i]) || !/\s+by\s+/i.test(lines[i])) {
-        continue;
-      }
-      
-      var foundIp = null;
-      
-      // Priority A: IP inside square brackets [x.x.x.x] or [IPv6]
-      var bracketMatch = lines[i].match(/\[([^\]]+)\]/);
-      if (bracketMatch && isValidIpFormat(bracketMatch[1])) {
-        var cleaned = cleanIp(bracketMatch[1]);
-        if (!isExcludedIp(cleaned)) {
-          foundIp = cleaned;
-        }
-      }
-      
-      // Priority B: Any valid IP in the line (fallback if no bracketed IP)
-      if (!foundIp) {
-        var matches = lines[i].match(new RegExp(regIp, "gi"));
-        if (matches) {
-          for (var k = 0; k < matches.length; k++) {
-            if (isValidIpFormat(matches[k])) {
-              var cleanedMatch = cleanIp(matches[k]);
-              if (!isExcludedIp(cleanedMatch)) {
-                foundIp = cleanedMatch;
-                break; // Take the first valid IP found in this specific header line
-              }
-            }
-          }
-        }
-      }
-      
-      // CRITICAL FIX: If we found a trustworthy IP in this Received header, RETURN IT IMMEDIATELY.
-      // Do not continue scanning deeper into the headers to avoid forged "oldest" headers.
-      if (foundIp) {
-        return foundIp;
-      }
-    }
+    if (!/^Received:/i.test(lines[i])) continue;
+    if (/javascript:/i.test(lines[i]) || !/\s+by\s+/i.test(lines[i])) continue;
+
+    var fromPart = lines[i].split(/\s+by\s+/i)[0];
+    // IPs inside parentheses are recorded by the receiving server; the HELO name is not.
+    var inParentheses = (fromPart.match(/\([^)]*\)/g) || []).join(" ");
+    var found = firstPublicIp(inParentheses) || firstPublicIp(fromPart);
+    if (found) return found;
   }
-  
-  // Fallback 1: X-Originating-IP
-  var matchOrig = text.match(new RegExp("X-Originating-IP:\\s*\\[?(" + regIp + ")\\]?", "i"));
-  if (matchOrig && matchOrig[1] && isValidIpFormat(matchOrig[1])) {
-    var ipClean = cleanIp(matchOrig[1]);
-    if (!isExcludedIp(ipClean)) return ipClean;
+
+  // Fallback: X-Originating-IP. Other IPs (body, arbitrary text) are never used.
+  for (var j = 0; j < lines.length; j++) {
+    if (/^X-Originating-IP:/i.test(lines[j])) return firstPublicIp(lines[j].replace(/^[^:]*:/, ""));
   }
-  
-  // Fallback 2: Any IP in the text (last resort)
-  var allIps = text.match(new RegExp(regIp, "gi"));
-  if (allIps) {
-    for (var j = allIps.length - 1; j >= 0; j--) {
-      if (isValidIpFormat(allIps[j])) {
-        var ipAny = cleanIp(allIps[j]);
-        if (!isExcludedIp(ipAny)) return ipAny;
-      }
-    }
-  }
-  
   return null;
 }
 
-function isValidIpFormat(str) {
-  if (!str) return false;
-  if (str.indexOf(".") !== -1) {
-    var parts = str.split(".");
-    if (parts.length !== 4) return false;
-    for (var i = 0; i < 4; i++) {
-      var num = Number(parts[i]);
-      if (isNaN(num) || num < 0 || num > 255 || (parts[i].length > 1 && parts[i].startsWith("0"))) return false;
-    }
-    return true;
+function firstPublicIp(text) {
+  var tokens = String(text).replace(/IPv6:/gi, " ").match(/[0-9A-Fa-f:.]{2,}/g) || [];
+  for (var i = 0; i < tokens.length; i++) {
+    var ip = tokens[i].replace(/^\.+|\.+$/g, "").replace(/([^:]):$/, "$1");
+    if (isValidIpFormat(ip) && !isExcludedIp(ip)) return ip;
   }
-  if (str.indexOf(":") !== -1) {
-    var hexParts = str.split(":");
-    if (hexParts.length < 3) return false;
-    if (hexParts.length === 3) {
-      var p0 = parseInt(hexParts[0], 10), p1 = parseInt(hexParts[1], 10), p2 = parseInt(hexParts[2], 10);
-      if (!isNaN(p0) && !isNaN(p1) && !isNaN(p2) && p0 < 24 && p1 < 60 && p2 < 60) return false; // Likely time format
-    }
-    return true;
-  }
-  return false;
+  return null;
 }
 
-function cleanIp(ip) {
-  if (!ip) return "";
-  return String(ip).replace(/[\[\]\(\)\'\"]/g, "").replace(/%.*$/, "").trim();
+function isIPv4(ip) {
+  return /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(ip);
+}
+
+function isIPv6(ip) {
+  var text = String(ip);
+  var mapped = text.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) {
+    if (!isIPv4(mapped[2])) return false;
+    text = mapped[1] + "0:0";
+  }
+  var halves = text.split("::");
+  if (halves.length > 2) return false;
+  var groups = halves.join(":").split(":").filter(function(g) { return g !== ""; });
+  if (!groups.every(function(g) { return /^[0-9a-f]{1,4}$/i.test(g); })) return false;
+  if (halves.length === 2) return groups.length <= 7;
+  return text.split(":").length === 8 && groups.length === 8;
+}
+
+function isValidIpFormat(str) {
+  return !!str && (isIPv4(str) || isIPv6(str));
 }
 
 function isExcludedIp(ip) {
   if (!ip) return true;
-  var lowerIp = ip.toLowerCase();
-  if (lowerIp.indexOf("::ffff:") === 0) return isExcludedIp(lowerIp.substring(7)); // Handle IPv4-mapped IPv6
-  if (lowerIp === "127.0.0.1" || lowerIp === "::1" || lowerIp === "0:0:0:0:0:0:0:1") return true;
-  if (lowerIp.indexOf("10.") === 0 || lowerIp.indexOf("192.168.") === 0 || lowerIp.indexOf("127.") === 0) return true;
-  if (lowerIp.indexOf("172.") === 0) {
-    var parts = lowerIp.split(".");
-    if (parts.length >= 2) { var second = parseInt(parts[1], 10); if (second >= 16 && second <= 31) return true; }
+  var lower = ip.toLowerCase();
+  if (lower.indexOf("::ffff:") === 0) return isExcludedIp(lower.substring(7));
+  if (EXCLUDED_IP_PREFIXES.some(function(p) { return lower.indexOf(p.toLowerCase()) === 0; })) return true;
+
+  if (lower.indexOf(":") === -1) {
+    var o = lower.split(".").map(Number);
+    return o[0] === 0 || o[0] === 10 || o[0] === 127 || o[0] >= 224 ||
+      (o[0] === 100 && o[1] >= 64 && o[1] <= 127) ||          // CGNAT
+      (o[0] === 169 && o[1] === 254) ||                       // Link-local
+      (o[0] === 172 && o[1] >= 16 && o[1] <= 31) ||
+      (o[0] === 192 && (o[1] === 168 || (o[1] === 0 && o[2] === 2))) ||
+      (o[0] === 198 && (o[1] === 18 || o[1] === 19 || (o[1] === 51 && o[2] === 100))) ||
+      (o[0] === 203 && o[1] === 0 && o[2] === 113);
   }
-  
-  // Added: Esclude l'intervallo Carrier-Grade NAT (CGNAT) 100.64.0.0/10
-  if (lowerIp.indexOf("100.") === 0) {
-    var parts = lowerIp.split(".");
-    if (parts.length >= 2) { var second = parseInt(parts[1], 10); if (second >= 64 && second <= 127) return true; }
-  }
-  
-  // Exclude Multicast (224-239) and Reserved/Future Use (240-255)
-  if (lowerIp.indexOf(".") !== -1) {
-    var firstOctet = parseInt(lowerIp.split(".")[0], 10);
-    if (firstOctet >= 224) return true;
-  }
-  if (lowerIp.indexOf("fe80:") === 0 || lowerIp.indexOf("fc00:") === 0 || lowerIp.indexOf("fd00:") === 0 || lowerIp.indexOf("2002:") === 0) return true;
-  if (lowerIp.indexOf("209.85.") === 0 || lowerIp.indexOf("195.130.225.") === 0 || lowerIp.indexOf("37.163.") === 0) return true;
-  return false;
+  // Only global unicast (2000::/3) is reportable; skip 6to4 and documentation ranges.
+  return !/^[23][0-9a-f]{3}:/.test(lower) || lower.indexOf("2002:") === 0 || /^2001:0?db8:/.test(lower);
 }
 
 // ============================================================
 // PHISHING / SPAM / FALSE POSITIVE CLASSIFICATION
 // ============================================================
-function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, rawContent) {
+function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, rawContent, htmlBody) {
   var reasons = [];
+  var holdForReview = false;
   var score = 0;
   var signalCategories = {};
   
@@ -687,7 +593,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   if (/=\?(?:utf-8|iso-8859-1|windows-1252)\?[bq]\?/i.test(headerText)) {
     score += 2;
     signalCategories.structural = true;
-    reasons.push("Obfuscated Base64/Quoted-Printable encoding detected in raw headers");
+    reasons.push("Base64/Quoted-Printable encoded words found in headers");
   }
 
     // 3. Authentication signals (UPDATED)
@@ -695,7 +601,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   var receivedSpf = headerText.match(/Received-SPF:[^\n]*/gi) || [];
   var allAuthLines = authResults.concat(receivedSpf).join(" ").toLowerCase();
   var spfFail = /spf=(fail|softfail)/.test(allAuthLines);
-  // AGGIUNTO: cattura anche permerror (chiave mancante/non valida) e temperror
+  // permerror (missing or invalid key) and temperror are treated as failures too
   var dkimFail = /dkim=(fail|permerror|temperror)/.test(allAuthLines);
   var dmarcFail = /dmarc=fail/.test(allAuthLines);
   if (spfFail || dkimFail || dmarcFail) {
@@ -707,7 +613,8 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   // 4. Display name impersonating a brand/institution
   var brandNames = ["decathlon", "state farm", "state-farm", "enterprise", "ynab", "novapay", "paypal", "amazon", "poste", "posteitaliane", "intesa", "unicredit", "microsoft", "google", "apple", "netflix", "dhl", "fedex", "ups", "agenzia delle entrate", "inps", "aruba", "bancoposta", "tim", "vodafone", "enel", "eni", "ebay", "subito", "sda", "brt", "gls"];
   brandNames.forEach(function(brand) {
-    if (displayName.toLowerCase().indexOf(brand) !== -1 && fromDomain.indexOf(brand) === -1) {
+    var wholeWord = new RegExp("(^|[^a-z])" + brand + "([^a-z]|$)", "i");
+    if (wholeWord.test(displayName) && fromDomain.indexOf(brand.replace(/[\s-]/g, "")) === -1) {
       score += 3;
       signalCategories.brand = true;
       reasons.push("Display name imitates '" + brand + "' but real domain is '" + fromDomain + "'");
@@ -717,7 +624,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   // 4b. Fake Financial Authority Detection
   // Catches display names impersonating regulations/authorities from non-official domains.
   var fakeAuthorityKeywords = /\b(regulation|authority|consob|mica|sec|fca|recovery|recupero|claim|finance)\b/i;
-  var officialDomainPattern = /\.(gov|gouv|gc\.ca|europa\.eu|italia\.it|parlamento\.it)\b/i;
+  var officialDomainPattern = /(\.gov(\.[a-z]{2})?|\.gouv\.fr|\.gc\.ca|(^|\.)(europa\.eu|italia\.it|parlamento\.it))$/i;
   
   if (fakeAuthorityKeywords.test(displayName) && !officialDomainPattern.test(fromDomain)) {
     score += 3;
@@ -747,7 +654,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
     }
   }
 
-  // 6. Standard Keywords (ESPANSO per Spam Casinò/Gioco in Italiano)
+  // 6. Standard keywords (multi-language, including Italian casino/gambling spam)
   var highRiskKeywords = ["verify your account", "account suspended", "account locked", "urgent action required", "confirm your identity", "welcome bonus", "free spins", "exclusive bonus", "giri gratuiti", "giri gratis", "bonus di benvenuto"];
   var mediumRiskKeywords = ["password", "bank", "credit card", "iban", "casino", "slots", "125%", "upto", "up to", "versamento", "ricarica", "senza deposito", "primo versamento", "prelievo"];
   
@@ -764,7 +671,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   // 7. Universal Bulk Spam / Marketing Abuse Detection
   var bulkSpamScore = 0;
   var bulkSpamReasons = [];
-  if (/[a-zA-Z]+\.[a-zA-Z0-9]{6,}@/.test(fromEmail)) {
+  if (/[a-z]+\.(?=[a-z]*\d)[a-z0-9]{6,}@/i.test(fromEmail)) {
     bulkSpamScore += 2;
     bulkSpamReasons.push("Randomized string in sender email local part");
   }
@@ -808,8 +715,8 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
 
     // 9. Universal Classifieds Bot Detection (EXPANDED)
   // Expanded free providers to include major European free email services heavily abused by marketplace bots
-  var isFreeProvider = /(gmail|yahoo|outlook|hotmail|icloud|aol)\.com$/.test(fromDomain) || 
-                       /(web\.de|gmx\.de|tiscali\.it|libero\.it|virgilio\.it|alice\.it)$/.test(fromDomain);
+  var isFreeProvider = /(^|\.)(gmail|yahoo|outlook|hotmail|icloud|aol)\.com$/.test(fromDomain) || 
+                       /(^|\.)(web\.de|gmx\.de|tiscali\.it|libero\.it|virgilio\.it|alice\.it)$/.test(fromDomain);
                        
   // Added underscore+numbers pattern to catch more burner variations
   var isBurnerEmail = /^[a-z]{6,}[0-9]{2,}@/.test(fromEmail) || /^[a-z_]+\d+@/.test(fromEmail);
@@ -841,10 +748,9 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
     reasons.push("Suspiciously deep subdomain structure (typical of burner domains)");
   }
   if (displayName && emailLocalPart) {
-    // AGGIUNTO: il trattino '-' ora è consentito nella pulizia del nome
     var nameClean = displayName.toLowerCase().replace(/[^a-z\s-]/g, '');
     var localClean = emailLocalPart.toLowerCase();
-    if (/^[a-z\s-]+$/.test(nameClean) && /[0-9]|alert|no-reply|info|support|admin|careers|hr|contact/i.test(localClean)) {
+    if (/^[a-z\s-]+$/.test(nameClean) && /[0-9]|alert|no-reply|info|support|admin|careers|hr|contact|digest|newsletter|marketing/i.test(localClean)) {
       if (!nameClean.includes(localClean.replace(/[^a-z]/g, '')) && !localClean.includes(nameClean.replace(/[^a-z]/g, ''))) {
         score += 2;
         signalCategories.structural = true;
@@ -854,7 +760,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   }
 
   // 11. Expanded Payment/Account Phishing Keywords
-  var extendedPhishingKeywords = /\b(payment failed|update payment|subscription renewal|cloud storage|account suspended|verify your identity|urgent action|required action|deposit successful|funds available|transaction id|order confirmed|rendimento|investimento|investitori|guadagno|profitto|return|profit)\b/i;
+  var extendedPhishingKeywords = /\b(payment failed|update payment|subscription renewal|cloud storage|account suspended|verify your identity|urgent action|required action|deposit successful|funds available|transaction id|order confirmed|rendimento|investimento|investitori|guadagno|profitto|return|profit|bonus|freespins|free spins|jackpot|real money|casino|casinò|slot|wager)\b/i;
   if (extendedPhishingKeywords.test(subject + " " + bodyLower)) {
     score += 3;
     signalCategories.keywords = true;
@@ -912,7 +818,7 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   }
   var hrefTextMismatch = /href\s*=\s*["']https?:\/\/([^"'\/]+)[^"']*["'][^>]*>\s*(?:https?:\/\/)?([a-z0-9.-]+\.[a-z]{2,})/gi;
   var mismatchMatch;
-  while ((mismatchMatch = hrefTextMismatch.exec(bodyText || "")) !== null) {
+  while ((mismatchMatch = hrefTextMismatch.exec(htmlBody || "")) !== null) {
     var hrefDomain = mismatchMatch[1].toLowerCase();
     var visibleDomain = mismatchMatch[2].toLowerCase();
     if (hrefDomain !== visibleDomain && hrefDomain.indexOf(visibleDomain) === -1) {
@@ -981,15 +887,16 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
     signalCategories.keywords = true;
     reasons.push("List validation/ping spam detected (requests reply confirmation without legitimate content or links)");
   } else if (validationPhrases.test(subject + " " + bodyLower) && hasNoLinks && isVeryShort && isForwarded) {
-    // Optional: still flag it, but with a lower score or specific reason to prevent auto-reporting
-    score += 2; 
+    // Flag it, but never auto-report: the forwarder would be penalized
+    holdForReview = true;
+    score += 2;
     signalCategories.keywords = true;
-    reasons.push("Ping spam detected, but SKIPPED reporting due to SRS/forwarding headers (avoids penalizing forwarding infrastructure)");
+    reasons.push("Ping spam detected with SRS/forwarding headers: held for manual review");
   }
 
   // 19. Universal Recovery Scam Detection (Structural & Multi-language)
   // Targets the invariant core: claiming to recover lost funds + requesting personal/financial details.
-  var recoveryConcept = /\b(recovery|recupero|reclaim|claim|pers[o|u]|perdu|verloren|lost|trading|crypto|fondi|fonds|gelder|investment)\b/i;
+  var recoveryConcept = /\b(recovery|recupero|reclaim|claim|pers[ou]|perdu|verloren|lost|trading|crypto|fondi|fonds|gelder|investment)\b/i;
   var dataRequestConcept = /\b(nome|cognome|telefono|phone|somma|amount|perdit|loss|perte|verlust|valutazione|assessment|evaluation)\b/i;
   
   var hasRecoveryConcept = recoveryConcept.test(subject + " " + bodyLower);
@@ -1009,37 +916,28 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   // Final Classification
   var categoryCount = Object.keys(signalCategories).length;
   var category = (score >= 7 && categoryCount >= 2) ? "phishing" : "spam";
-  return { category: category, score: score, reasons: reasons, fromDomain: fromDomain };
+  return { category: category, score: score, reasons: reasons, fromDomain: fromDomain, holdForReview: holdForReview };
 }
 
-function isSafeAbuseTarget(ip, abuseEmails, senderDomain) {
-  if (!ip || !abuseEmails || abuseEmails.length === 0) return false;
-  if (isExcludedIp(ip)) return false;
-  
-  var trapMatch = abuseEmails.some(function(email) {
+function getSafeAbuseTargets(ip, abuseEmails, senderDomain) {
+  if (!ip || isExcludedIp(ip)) return [];
+  return (abuseEmails || []).filter(function(email) {
     var domain = email.split("@")[1];
-    return domain && KNOWN_TRAP_ABUSE_DOMAINS.indexOf(domain) !== -1;
+    if (!domain || KNOWN_TRAP_ABUSE_DOMAINS.indexOf(domain) !== -1) return false;
+    // Never report to the sender's own domain
+    return !(senderDomain && (domain === senderDomain || domain.endsWith("." + senderDomain)));
   });
-  if (trapMatch) return false;
-  
-  var suspicious = abuseEmails.every(function(email) {
-    var domain = email.split("@")[1];
-    return domain && senderDomain && (domain === senderDomain || domain.endsWith("." + senderDomain));
-  });
-  if (suspicious) return false;
-  
-  return true;
 }
 // ============================================================
-// OPTIONAL: ARF (RFC 5965) FEEDBACK-REPORT ATTACHMENT
+// OPTIONAL: ARF-STYLE (RFC 5965 FIELDS) SUMMARY ATTACHMENT
 // ============================================================
-function buildArfBlob(result, evalResult, subject, rawHeader) {
+function buildArfBlob(result, evalResult, subject, messageDate) {
   try {
-    var arrivalDate = new Date().toUTCString();
-    var arf = "Feedback-Type: " + (evalResult.category === "phishing" ? "phishing" : "abuse") + "\n" +
-              "User-Agent: AppsScriptAbuseReporter/1.0\nVersion: 1\n" +
-              "Original-Mail-From: " + (rawHeader.match(/^From:[^\n]*/mi) || [""])[0].replace(/^From:\s*/i, "") + "\n" +
-              "Source-IP: " + result.ip + "\nArrival-Date: " + arrivalDate + "\n" +
+    var envelope = result.evidenceHeader.match(/^Return-Path:\s*<?([^>\s]*)>?/mi);
+    var arf = "Feedback-Type: " + (evalResult.category === "phishing" ? "fraud" : "abuse") + "\n" +
+              "User-Agent: AppsScriptAbuseReporter/1.6.0\nVersion: 1\n" +
+              "Original-Mail-From: " + (envelope ? envelope[1] : "") + "\n" +
+              "Source-IP: " + result.ip + "\nArrival-Date: " + messageDate.toUTCString() + "\n" +
               "Reported-Domain: " + evalResult.fromDomain + "\nOriginal-Subject: " + subject + "\n";
     return Utilities.newBlob(arf, "text/plain", "feedback-report.txt");
   } catch (e) {
@@ -1056,7 +954,6 @@ function fetchWithRetry(url, options, maxRetries) {
   var attempt = 0;
   var lastError = null;
   var fetchOptions = options || { muteHttpExceptions: true, followRedirects: true };
-  if (!fetchOptions.timeout) fetchOptions.timeout = 30000; // Enforce 30s timeout
   
   while (attempt < maxRetries) {
     try {
@@ -1083,77 +980,36 @@ function fetchWithRetry(url, options, maxRetries) {
 // ============================================================
 // ABUSE CONTACT LOOKUP (RDAP / RIPE / ARIN)
 // ============================================================
-function getAbuseFromIp(ipAddress, headerText, fromDomain) {
-  var infoApi = queryIpApi(ipAddress);
-  var providerName = infoApi.org || infoApi.isp || "Unknown";
-  
-  // Hardcode correction for known ESPs if API misidentifies them
-  if (headerText && /elasticemail\.com/i.test(headerText)) {
+function getAbuseFromIp(ipAddress, headerText) {
+  var cached = getCachedLookup(ipAddress, PERSISTENT_CACHE);
+  if (cached) return cached;
+
+  var info = queryIpApi(ipAddress);
+  var providerName = info.org || info.isp || "Unknown";
+
+  // Correction for a known ESP that IP databases may misidentify
+  if (headerText && /^Received:.*elasticemail\.com/im.test(headerText)) {
     providerName = "Elastic Email";
   }
 
-  var rdapEmails = searchAbuseFromIp(ipAddress);
-  var candidateEmails = rdapEmails.length > 0 ? rdapEmails : extractAbuseFromHeader(headerText || "");
+  var candidates = searchAbuseFromIp(ipAddress);
   var validEmails = [];
-  var hadDeadEnds = false;
-
-  for (var i = 0; i < candidateEmails.length; i++) {
-    var email = candidateEmails[i];
-    var domain = email.split('@')[1];
-    
-    // 1. CHECK FOR DEAD-END/SINKHOLE DOMAINS
+  for (var i = 0; i < candidates.length; i++) {
+    var email = candidates[i];
+    var domain = email.split("@")[1];
     if (DEAD_END_ABUSE_DOMAINS.indexOf(domain) !== -1) {
-      Logger.log("--> SKIPPED DEAD-END: Confirmed sinkhole domain: " + domain + " (Will attempt upstream fallback)");
-      hadDeadEnds = true;
+      Logger.log("--> SKIPPED DEAD-END: " + domain);
       continue;
     }
-    
-    // 2. APPLY INTELLIGENT OVERRIDE
     if (ABUSE_DOMAIN_OVERRIDES[domain]) {
-      var overrideEmail = ABUSE_DOMAIN_OVERRIDES[domain];
-      var overrideDomain = overrideEmail.split('@')[1];
-      
-      if (DEAD_END_ABUSE_DOMAINS.indexOf(overrideDomain) !== -1) {
-        Logger.log("--> SKIPPED OVERRIDE: Target is also a dead-end: " + overrideDomain);
-        hadDeadEnds = true;
-        continue;
-      }
-      
-      Logger.log("--> OVERRIDE APPLIED: Replacing unreliable domain '" + domain + "' with '" + overrideEmail + "'");
-      if (validEmails.indexOf(overrideEmail) === -1) {
-        validEmails.push(overrideEmail);
-      }
-      continue;
+      Logger.log("--> OVERRIDE APPLIED: '" + domain + "' replaced with '" + ABUSE_DOMAIN_OVERRIDES[domain] + "'");
+      email = ABUSE_DOMAIN_OVERRIDES[domain];
     }
-    
-    // 3. BLOCK IF NO OVERRIDE AND DOMAIN DOES NOT MATCH SENDER
-    if (rdapEmails.length === 0 && fromDomain && domain !== fromDomain) {
-      Logger.log("--> BLOCKED: Header abuse domain ('" + domain + "') does not match sender domain ('" + fromDomain + "')");
-      continue;
-    }
-    
-    if (validEmails.indexOf(email) === -1) {
-      validEmails.push(email);
-    }
+    if (validEmails.indexOf(email) === -1) validEmails.push(email);
   }
 
-  // 4. UPSTREAM FALLBACK: If all local contacts are dead-ends, escalate to the RIR.
-  if (validEmails.length === 0 && hadDeadEnds) {
-    if (ipAddress.startsWith("103.") || ipAddress.startsWith("104.") || ipAddress.startsWith("105.")) {
-      Logger.log("--> UPSTREAM ESCALATION: Local contacts failed. Reporting to APNIC (RIR).");
-      validEmails.push("abuse@apnic.net");
-      providerName = "APNIC (Upstream Escalation)";
-    } else {
-      Logger.log("--> NO VALID CONTACT: All candidates were dead-ends or blocked.");
-    }
-  }
-
-  if (validEmails.length > 0) {
-    setCachedAbuseEmails(ipAddress, validEmails, PERSISTENT_CACHE);
-    return { provider: providerName, abuseEmails: validEmails };
-  }
-  
-  return { provider: providerName, abuseEmails: [] };
+  if (validEmails.length > 0) setCachedLookup(ipAddress, providerName, validEmails, PERSISTENT_CACHE);
+  return { provider: providerName, abuseEmails: validEmails };
 }
 
 function searchAbuseFromIp(ipAddress) {
@@ -1186,17 +1042,9 @@ function searchAbuseFromIp(ipAddress) {
   return emails;
 }
 
-var RDAP_BOOTSTRAP_V6 = null;
 function getRdapBaseUrl(ip) {
-  var isV6 = ip.indexOf(":") !== -1;
-  var bootstrapUrl = isV6 ? "https://data.iana.org/rdap/ipv6.json" : "https://data.iana.org/rdap/ipv4.json";
-  if (isV6) {
-    if (RDAP_BOOTSTRAP_V6 === null) RDAP_BOOTSTRAP_V6 = loadRdapBootstrap(bootstrapUrl);
-    return lookupRdapUrl(ip, RDAP_BOOTSTRAP_V6, true);
-  } else {
-    if (RDAP_BOOTSTRAP === null) RDAP_BOOTSTRAP = loadRdapBootstrap(bootstrapUrl);
-    return lookupRdapUrl(ip, RDAP_BOOTSTRAP, false);
-  }
+  if (RDAP_BOOTSTRAP === null) RDAP_BOOTSTRAP = loadRdapBootstrap("https://data.iana.org/rdap/ipv4.json");
+  return lookupRdapUrl(ip, RDAP_BOOTSTRAP);
 }
 
 function loadRdapBootstrap(url) {
@@ -1207,28 +1055,22 @@ function loadRdapBootstrap(url) {
   return false;
 }
 
-function lookupRdapUrl(ip, bootstrapData, isV6) {
+function lookupRdapUrl(ip, bootstrapData) {
   if (!bootstrapData || !bootstrapData.services) return null;
   var bestUrl = null, bestMask = -1;
+  var ipLong = ipToLong(ip);
+  // RFC 9224: each service is [ [prefixes], [urls] ]
   bootstrapData.services.forEach(function(service) {
-    var prefixes = service[1] || [], urls = service[2] || [];
+    var prefixes = service[0] || [], urls = service[1] || [];
     if (!urls.length) return;
     prefixes.forEach(function(prefix) {
       var parts = prefix.split("/");
       if (parts.length < 2) return;
       var mask = parseInt(parts[1], 10);
-      if (!isV6) {
-        var ipLong = ipToLong(ip);
-        var maskBits = mask === 0 ? 0 : ((~0 << (32 - mask)) >>> 0);
-        var netLong = ipToLong(parts[0]);
-        if (((ipLong & maskBits) >>> 0) === ((netLong & maskBits) >>> 0) && mask > bestMask) {
-          bestMask = mask; bestUrl = urls[0];
-        }
-      } else {
-        var prefixNorm = parts[0].toLowerCase(), ipNorm = ip.toLowerCase();
-        if ((ipNorm === prefixNorm || ipNorm.startsWith(prefixNorm + ":")) && mask > bestMask) {
-          bestMask = mask; bestUrl = urls[0];
-        }
+      var maskBits = mask === 0 ? 0 : ((~0 << (32 - mask)) >>> 0);
+      if (((ipLong & maskBits) >>> 0) === ((ipToLong(parts[0]) & maskBits) >>> 0) && mask > bestMask) {
+        bestMask = mask;
+        bestUrl = urls[0];
       }
     });
   });
@@ -1243,10 +1085,9 @@ function ipToLong(ip) {
   return long >>> 0;
 }
 
-function isIPv4(ip) { return /^(\d{1,3}\.){3}\d{1,3}$/.test(ip); }
 
 function fetchRdapAndExtract(url) {
-  var options = { muteHttpExceptions: true, followRedirects: true, headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AbuseReporter/1.0" } };
+  var options = { muteHttpExceptions: true, followRedirects: true, headers: { "User-Agent": "AbuseReporter/1.6.0" } };
   var res = fetchWithRetry(url, options, 3);
   if (!res) return [];
   var code = res.getResponseCode(), text = res.getContentText();
@@ -1264,7 +1105,6 @@ function fetchRdapAndExtract(url) {
     } catch (e) {}
   }
   if (emails.length === 0) emails = extractEmailsFromText(text, true);
-  if (emails.length === 0) emails = extractEmailsFromText(text, false);
   return filterValidEmails(emails);
 }
 
@@ -1283,7 +1123,6 @@ function findEmailsInRdap(obj, targetRoles, visitedSet) {
       emails = emails.concat(findEmailsInRdap(entity, targetRoles, visitedSet));
     });
   }
-  if (obj.vcardArray) emails = emails.concat(extractEmailFromVcard(obj.vcardArray));
   return emails;
 }
 
@@ -1295,7 +1134,7 @@ function extractEmailFromVcard(vcardArray) {
   props.forEach(function(prop) {
     if (Array.isArray(prop) && prop.length >= 4) {
       var name = String(prop[0]).toLowerCase();
-      if (name.indexOf("email") !== -1 || name.indexOf("abuse") !== -1) {
+      if (name === "email") {
         var val = prop[prop.length - 1];
         if (typeof val === "string" && val.indexOf("@") !== -1) emails.push(val.replace(/^mailto:/i, ""));
       }
@@ -1392,33 +1231,16 @@ function searchArin(ipAddress) {
   return [];
 }
 
-function extractAbuseFromHeader(textToScan) {
-  var emails = [];
-  var abuseHeaderLines = String(textToScan).match(/(?:X-Report-Abuse|X-Abuse-Contact|X-Complaints-To|X-Abuse|Abuse-Contact|Report-Abuse|X-Abuse-Info):[^\n]*/gi) || [];
-  abuseHeaderLines.forEach(function(line) {
-    var lineEmails = line.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
-    emails = emails.concat(lineEmails);
-  });
-  var genericAbuse = String(textToScan).match(/\babuse@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/gi) || [];
-  emails = emails.concat(genericAbuse);
-  return filterValidEmails(emails);
-}
 
 function queryIpApi(ipAddress) {
-  var url1 = "https://ipwho.is/" + ipAddress;
-  var res1 = fetchWithRetry(url1, { muteHttpExceptions: true }, 2);
-  if (res1 && res1.getResponseCode() === 200) {
-    try {
-      var data = JSON.parse(res1.getContentText());
-      if (data.success) return { org: (data.connection && data.connection.org) ? data.connection.org : "Unknown", isp: data.isp || "Unknown" };
-    } catch (e) {}
+  var res = fetchWithRetry("https://ipwho.is/" + encodeURIComponent(ipAddress), { muteHttpExceptions: true }, 2);
+  if (res && res.getResponseCode() === 200) {
+    var data = safeParse(res.getContentText());
+    if (data && data.success && data.connection) return { org: data.connection.org, isp: data.connection.isp };
   }
-  // FIXED: Enforce HTTPS for ip-api.com fallback
-  var url2 = "https://ip-api.com/json/" + ipAddress;
-  var res2 = fetchWithRetry(url2, { muteHttpExceptions: true }, 2);
-  if (res2 && res2.getResponseCode() === 200) {
-    try { return JSON.parse(res2.getContentText()); } catch (e) {}
-  }
+  // The free ip-api.com tier supports plain HTTP only (only the spam source IP is sent).
+  var fallback = fetchWithRetry("http://ip-api.com/json/" + encodeURIComponent(ipAddress), { muteHttpExceptions: true }, 2);
+  if (fallback && fallback.getResponseCode() === 200) return safeParse(fallback.getContentText()) || {};
   return {};
 }
 

@@ -17,19 +17,19 @@ Most email users passively accept spam, trusting filters to catch threats. But s
 ## How it works
 ![Main Window](Main_Window.jpg)
 1. **Scans your Gmail spam folder** (configurable, default: 30 messages per run).
-2. **Extracts the real originating IP** from email headers (handles forwarded emails, attachments, IPv4/IPv6).
+2. **Extracts the real originating IP** from email headers (IPv4/IPv6; forwarded emails from trusted senders).
 3. **Classifies the threat** using heuristic scoring (phishing vs. spam, brand impersonation, homoglyph attacks, suspicious links, obfuscation).
-4. **Looks up abuse contacts** via RDAP bootstrap (IANA), RIPE, ARIN, APNIC, LACNIC, AFRINIC with intelligent caching.
-5. **Sends formatted abuse reports** with full headers attached.
+4. **Looks up abuse contacts** via RDAP (IANA bootstrap and regional registries), with RIPE and ARIN fallbacks and a persistent cache.
+5. **Sends formatted abuse reports** with the original headers and body attached.
 6. **Trashes the message** after reporting.
 
 ## Key features
 
-- **Smart IP extraction** — prioritizes RFC-compliant bracket notation `[x.x.x.x]` in `Received:` headers, avoiding false positives from reverse-DNS hostnames.
-- **Forwarded email support** — automatically detects and handles emails forwarded from other providers to Gmail. The script extracts the *original* source IP from the forwarded headers, not the forwarding server's IP.
+- **Smart IP extraction** — uses the address recorded by the receiving server in `Received:` headers, ignoring forged HELO names and body text.
+- **Forwarded email support** — for senders listed in `TRUSTED_FORWARDER_ADDRESSES`, extracts the *original* source IP from the attached or inline forwarded headers.
 - **Phishing detection** — scores emails based on authentication failures (SPF/DKIM/DMARC), brand impersonation, homoglyph mixing (Latin/Cyrillic/Greek), punycode domains, masked links, urgency patterns.
 - **Obfuscation detection** — detects Base64/Quoted-Printable encoded `From`/`Subject` headers (a common tactic to hide homoglyphs or bypass keyword filters).
-- **Anti-false-positive safeguards** — whitelist trusted domains, detect trap abuse addresses, verify SPF/DKIM/DMARC before reporting.
+- **Anti-false-positive safeguards** — whitelist trusted domains, skip trap abuse addresses, never report to the sender's own domain.
 - **Persistent cache** — stores RDAP lookups for 30 days to avoid rate limits.
 - **Rate limiting** — max 3 reports per provider per run to avoid abuse.
 - **Retry logic** — exponential backoff on all network requests.
@@ -42,34 +42,32 @@ Many users consolidate multiple email accounts into Gmail using automatic forwar
 
 **Note:** Not all email providers support automatic server-side forwarding (e.g., Outlook.com/Hotmail requires client-side rules). This feature works with providers that support server-side forwarding.
 
-**Abuse Reporter solves this by:**
-1. Detecting forwarded emails (both as `message/rfc822` attachments and inline forwards).
-2. Parsing the original headers embedded in the forwarded message.
-3. Extracting the true originating IP from the original `Received:` headers.
-4. Looking up the abuse contact for the *original* spam source, not the forwarding provider.
+**How the script handles forwards**
+
+A forwarded block can be forged, so it is analyzed only when the forwarding address is listed in `TRUSTED_FORWARDER_ADDRESSES`. A `message/rfc822` attachment is preferred; inline forwards work only if the original `Received:` lines are included. Automatic server-side forwarding keeps the original headers and is processed as a direct message: add your forwarding servers to `EXCLUDED_IP_PREFIXES`.
 
 ## Installation
 
 1. Go to [script.google.com](https://script.google.com) and click **New project**.
 2. Rename the project to "Abuse Reporter" (top left).
-3. Delete existing code and paste the code from `abuse-reporter.gs` into the `Code.gs` file.
-4. Configure the `CONFIG` section at the top (optional).
-5. Select `processAndSendAbuseReports` from the toolbar and click **Run** to grant the required permissions (Gmail, Properties, UrlFetch).
+3. Delete existing code and paste the code from `AbuseReporter.gs` into the `Code.gs` file. Replace the manifest with `appsscript.json` (see [INSTALL.md](INSTALL.md)).
+4. Configure the `CONFIG` section at the top. `DRY_RUN` is `true` by default: set it to `false` after checking the logs.
+5. Select `processAndSendAbuseReports` from the toolbar and click **Run** to grant the required permissions (Gmail, mail quota, external requests, Sheets).
 6. Go to the **Triggers** (clock icon) on the left sidebar and add a time-driven trigger (recommended: every 24 hours).
 
 ## Script Properties Configuration
 
-After installing the script, you need to configure two Script Properties for the cache and webhook functionality to work correctly.
+After installing the script, you need to know these two Script Properties (only the secret must be added manually).
 
 ### How to set them up:
 1. In the Apps Script editor, click on the **Project Settings** (gear icon ⚙️) on the left sidebar.
 2. Scroll down to the **Script Properties** section.
-3. Click **Add script property** and add the following two entries:
+3. Click **Add script property** and add the secret if you use the webhook:
 
 | Property Name | Value | Description |
 |---------------|-------|-------------|
 | `ABUSE_LOOKUP_CACHE_V1` | *(leave empty or auto-managed)* | Used internally by the script to persist RDAP lookup cache across runs. Do not modify manually. |
-| `ABUSE_REPORTER_SECRET` | *(your custom secret token, e.g., `9764368992`)* | Required **only** if you want to trigger the script via HTTP webhook (e.g., from an external scheduler). This token must match the `token` parameter in the webhook URL. |
+| `ABUSE_REPORTER_SECRET` | *(your custom secret token, use a long random value)* | Required **only** if you want to trigger the script via HTTP webhook (e.g., from an external scheduler). This token must match the `token` parameter in the webhook URL. |
 
 4. Click **Save script properties**.
 
@@ -93,6 +91,8 @@ In testing, this script has:
 - Correctly handled spam forwarded from secondary email accounts to Gmail.
 
 **The goal: make spam unprofitable by ensuring every message has consequences.**
+
+See the full [User Manual](docs/User_Manual.pdf).
 
 ## License
 
