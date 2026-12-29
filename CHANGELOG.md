@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.2] - 2026-12-29
+
+### Fixed
+- Encoded words in headers (e.g. accented subjects) no longer add to the score.
+- A different `Return-Path` domain no longer adds to the score when DMARC passes.
+- Replies to previous abuse reports are held in `Abuse/NeedsReview` instead of being reported.
+
 ## [1.6.1] - 2026-12-28
 
 ### Changed

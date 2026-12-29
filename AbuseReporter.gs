@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * ABUSE REPORTER - v1.6.1
+ * ABUSE REPORTER - v1.6.2
  * Reports messages found in the Gmail Spam folder to the abuse contact
  * of the network that sent them. License: MIT.
  * ============================================================
@@ -590,11 +590,9 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
     return { category: "likely-false-positive", score: 0, reasons: ["Sender domain is in TRUSTED_SENDER_DOMAINS whitelist"], fromDomain: fromDomain };
   }
 
-  // 2. Obfuscation Detection
-  if (/=\?(?:utf-8|iso-8859-1|windows-1252)\?[bq]\?/i.test(headerText)) {
-    score += 2;
-    signalCategories.structural = true;
-    reasons.push("Base64/Quoted-Printable encoded words found in headers");
+  // 2. Replies to our own reports are never reported again
+  if (/^In-Reply-To:/mi.test(headerText) && /\b(SPAM|PHISHING) Notice - /i.test(subject || "")) {
+    return { category: "spam", score: 0, reasons: ["Reply to a previous abuse report"], fromDomain: fromDomain, holdForReview: true };
   }
 
     // 3. Authentication signals (UPDATED)
@@ -648,7 +646,10 @@ function evaluateMessage(headerText, bodyText, subject, fromDecoded, fromRaw, ra
   var returnPathMatch = headerText.match(/Return-Path:\s*<?([^>\s]+)>?/i);
   if (returnPathMatch) {
     var returnPathDomain = (returnPathMatch[1].split("@")[1] || "").toLowerCase();
-    if (returnPathDomain && fromDomain && returnPathDomain !== fromDomain) {
+    // Only the topmost Authentication-Results header (added by the receiving server) is trusted
+    var topAuth = (headerText.match(/^Authentication-Results:.*$/mi) || [""])[0];
+    var dmarcPass = /^Authentication-Results:\s*mx\.google\.com;/i.test(topAuth) && /dmarc=pass/i.test(topAuth);
+    if (!dmarcPass && returnPathDomain && fromDomain && returnPathDomain !== fromDomain) {
       score += 3;
       signalCategories.auth = true;
       reasons.push("Return-Path domain ('" + returnPathDomain + "') differs from From domain ('" + fromDomain + "')");
@@ -936,7 +937,7 @@ function buildArfBlob(result, evalResult, subject, messageDate) {
   try {
     var envelope = result.evidenceHeader.match(/^Return-Path:\s*<?([^>\s]*)>?/mi);
     var arf = "Feedback-Type: " + (evalResult.category === "phishing" ? "fraud" : "abuse") + "\n" +
-              "User-Agent: AppsScriptAbuseReporter/1.6.1\nVersion: 1\n" +
+              "User-Agent: AppsScriptAbuseReporter/1.6.2\nVersion: 1\n" +
               "Original-Mail-From: " + (envelope ? envelope[1] : "") + "\n" +
               "Source-IP: " + result.ip + "\nArrival-Date: " + messageDate.toUTCString() + "\n" +
               "Reported-Domain: " + evalResult.fromDomain + "\nOriginal-Subject: " + subject + "\n";
@@ -1088,7 +1089,7 @@ function ipToLong(ip) {
 
 
 function fetchRdapAndExtract(url) {
-  var options = { muteHttpExceptions: true, followRedirects: true, headers: { "User-Agent": "AbuseReporter/1.6.1" } };
+  var options = { muteHttpExceptions: true, followRedirects: true, headers: { "User-Agent": "AbuseReporter/1.6.2" } };
   var res = fetchWithRetry(url, options, 3);
   if (!res) return [];
   var code = res.getResponseCode(), text = res.getContentText();
